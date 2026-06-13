@@ -422,6 +422,8 @@ class CodemanApp {
     this._loadBufferQueue = null;  // queued SSE events during buffer load
     this._bufferLoadSeq = 0;
     this._bufferLoadOwner = null;
+    this._refreshAfterOverload = false;
+    this._overloadRecoveryOwner = null;
 
     // Flicker filter state (buffers output after screen clears)
     this.flickerFilterBuffer = '';
@@ -1265,18 +1267,23 @@ class CodemanApp {
       // Hard cap: track total bytes queued in render buffers (pendingWrites +
       // flickerFilterBuffer). When rAF is throttled (tab
       // backgrounded, GPU busy), data accumulates with no flush, reaching
-      // 889KB+ and freezing Chrome for minutes. Drop data beyond 128KB and
-      // schedule a buffer reload to recover the display once the burst subsides.
+      // 889KB+ and freezing Chrome for minutes. On overload, reload from tmux
+      // instead of silently dropping arbitrary bytes from the live stream.
       const queued = (this.pendingWrites?.reduce((s, w) => s + w.length, 0) || 0)
         + (this.flickerFilterBuffer?.length || 0);
-      if (queued > 131072) { // 128KB — drop to prevent accumulation
-        // Schedule a self-recovery: reload the full terminal buffer once the
-        // queue drains (debounced to avoid hammering the API during sustained bursts).
+      if (queued > 262144) { // 256KB — recover from authoritative tmux buffer
+        this.pendingWrites = [];
+        this.flickerFilterBuffer = '';
+        this.flickerFilterActive = false;
+        this._refreshAfterOverload = true;
+        const overloadOwner = `overload-${Date.now()}`;
+        this._overloadRecoveryOwner = overloadOwner;
+        this._beginBufferLoad(overloadOwner);
         if (!this._clientDropRecoveryTimer) {
           this._clientDropRecoveryTimer = setTimeout(() => {
             this._clientDropRecoveryTimer = null;
             this._onSessionNeedsRefresh();
-          }, 2000);
+          }, 0);
         }
         return;
       }
@@ -1638,7 +1645,10 @@ class CodemanApp {
     // so reload the buffer to recover from any display corruption.
     if (!this.activeSessionId || !this.terminal) return;
     // Skip if buffer load already in progress — avoids competing clear+rewrite cycles
-    if (this._isLoadingBuffer) return;
+    if (this._isLoadingBuffer && !this._refreshAfterOverload) return;
+    const overloadOwner = this._overloadRecoveryOwner;
+    this._overloadRecoveryOwner = null;
+    this._refreshAfterOverload = false;
     try {
       const res = await fetch(`/api/sessions/${this.activeSessionId}/terminal?tail=${TERMINAL_TAIL_SIZE}`);
       const data = (await res.json())?.data ?? {};
@@ -1654,8 +1664,11 @@ class CodemanApp {
         if (this.activeSessionId) {
           this.sendResize(this.activeSessionId);
         }
+      } else if (overloadOwner) {
+        this._finishBufferLoad(overloadOwner);
       }
     } catch (err) {
+      if (overloadOwner) this._finishBufferLoad(overloadOwner);
       console.error('needsRefresh reload failed:', err);
     }
   }
