@@ -73,12 +73,12 @@ const LEADING_WHITESPACE_PATTERN = /^[\s\r\n]+/;
  *   (1049 also saves cursor and clears the alt buffer).
  * - CSI 3 J = erase saved lines (scrollback).
  *
- * Codex emits `\x1b[?1049h` and clear-scrollback sequences during startup and
- * on repaint. xterm.js obeys them by switching to the alt buffer (no native
- * scrollback) and wiping saved lines, so the user's conversation history
- * disappears on every tab switch / pane refresh. Stripping these from the
- * replayed byte stream keeps everything in the main buffer with scrollback
- * intact. Mirrors the live-stream strip in Session._handleTerminalOutput.
+ * TUI agent CLIs emit `\x1b[?1049h` and clear-scrollback sequences during
+ * startup and on repaint. xterm.js obeys them by switching to the alt buffer
+ * (no native scrollback) and wiping saved lines, so conversation history
+ * disappears on every tab switch / pane refresh. Stripping these from replayed
+ * byte streams keeps agent sessions in the main buffer with scrollback intact.
+ * Mirrors the live-stream strip in Session._handleTerminalOutput.
  */
 // eslint-disable-next-line no-control-regex
 const ALT_SCREEN_TOGGLE_PATTERN = /\x1b\[\?(?:47|1047|1049)[hl]/g;
@@ -668,18 +668,30 @@ export function registerSessionRoutes(
 
   // ========== Send Named Key (tmux send-keys -H) ==========
   // Sends raw hex bytes to tmux pane for keys like Shift+Enter / Ctrl+Enter.
-  // Uses send-keys -H (hex) to inject 0x0a (line feed) which Claude Code's
-  // Ink input recognizes as "insert newline" vs 0x0d (carriage return = submit).
+  //
+  // Current Claude Code (and other Kitty-keyboard-protocol-aware TUIs) no longer
+  // treat a bare 0x0a line feed as "insert newline" — they ignore it. The TUI
+  // instead expects the CSI-u (fixterms / Kitty keyboard) encoding of the key:
+  //   Shift+Enter => ESC [ 13 ; 2 u   (codepoint 13 = Enter, modifier 2 = Shift)
+  //   Ctrl+Enter  => ESC [ 13 ; 5 u   (modifier 5 = Ctrl)
+  // Bytes: ESC=1b '['=5b '1'=31 '3'=33 ';'=3b mod=3<n> 'u'=75.
+  // For this to be delivered the codeman tmux server must advertise extended
+  // keys (`set -s extended-keys on` + `terminal-features '*:extkeys'`), which
+  // TmuxManager configures on the server (see tmux-manager.ts).
+  // Ref: https://blog.fsck.com/agent-blog/2026/02/26/terminal-keyboard-protocol/
+  //      https://code.claude.com/docs/en/terminal-config
 
   app.post('/api/sessions/:id/send-key', async (req) => {
     const { id } = req.params as { id: string };
     const body = req.body as Record<string, unknown>;
     const key = typeof body?.key === 'string' ? body.key : '';
 
-    // Map key names to hex byte sequences
+    // Map key names to hex byte sequences (CSI-u encoded)
     const KEY_HEX_MAP: Record<string, string[]> = {
-      'S-Enter': ['0a'], // \n (line feed)
-      'C-Enter': ['0a'], // \n (line feed)
+      // ESC [ 13 ; 2 u  — Shift+Enter
+      'S-Enter': ['1b', '5b', '31', '33', '3b', '32', '75'],
+      // ESC [ 13 ; 5 u  — Ctrl+Enter
+      'C-Enter': ['1b', '5b', '31', '33', '3b', '35', '75'],
     };
     const hex = KEY_HEX_MAP[key];
     if (!hex) {
@@ -961,10 +973,10 @@ export function registerSessionRoutes(
     // the terminal appears empty when switching tabs.
     let strippedBuffer = stripInkRedrawBloat(rawBuffer);
 
-    // Strip alt-screen toggles and scrollback-erase from codex byte streams.
+    // Strip alt-screen toggles and scrollback-erase from agent TUI byte streams.
     // xterm.js obeys them by switching to its scrollback-less alt buffer and
     // wiping saved lines, so conversation history disappears on tab switch.
-    if (session.mode === 'codex') {
+    if (session.mode !== 'shell') {
       strippedBuffer = strippedBuffer
         .replace(ALT_SCREEN_TOGGLE_PATTERN, '')
         .replace(ERASE_SCROLLBACK_PATTERN, '')

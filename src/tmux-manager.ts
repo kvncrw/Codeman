@@ -750,6 +750,9 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
 
   private trueColorConfigured = false;
 
+  /** Whether the CSI-u extended-keys protocol has been enabled on the server (set once per lifetime) */
+  private extendedKeysConfigured = false;
+
   constructor() {
     super();
     this.setMaxListeners(50);
@@ -1121,6 +1124,29 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
             })
             .catch(() => {
               /* Non-critical — colors limited to 256 */
+            })
+        );
+      }
+
+      // Enable the extended-keys (CSI-u / Kitty keyboard) protocol — server-wide,
+      // set once per lifetime. Without this, tmux drops the `ESC [13;2u` byte
+      // sequence the send-key route emits for Shift+Enter, so Claude Code never
+      // sees the modified-Enter and the newline-insert (Bug: webview Shift+Enter)
+      // silently fails. `extended-keys on` makes tmux forward the sequences and
+      // `terminal-features '*:extkeys'` advertises the capability to every pane.
+      if (!this.extendedKeysConfigured) {
+        configPromises.push(
+          execAsync(`${this.tmux()} set-option -s extended-keys on`, { timeout: EXEC_TIMEOUT_MS })
+            .then(() =>
+              execAsync(`${this.tmux()} set-option -as terminal-features ",*:extkeys"`, {
+                timeout: EXEC_TIMEOUT_MS,
+              })
+            )
+            .then(() => {
+              this.extendedKeysConfigured = true;
+            })
+            .catch(() => {
+              /* Non-critical — falls back to legacy key handling */
             })
         );
       }

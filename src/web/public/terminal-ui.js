@@ -132,10 +132,25 @@ Object.assign(CodemanApp.prototype, {
         return false;
       }
 
+      // PageUp/PageDown should scroll the browser-side terminal history. If
+      // passed through to tmux, TUIs either ignore them or interpret them as
+      // navigation keys, leaving the xterm scrollback stuck at the bottom.
+      if ((ev.key === 'PageUp' || ev.key === 'PageDown') && ev.type === 'keydown') {
+        if (this.terminal) {
+          const amount = Math.max(1, (this.terminal.rows || 24) - 2);
+          const lines = ev.key === 'PageUp' ? -amount : amount;
+          this._scrollTerminalViewport?.(lines);
+        }
+        ev.preventDefault();
+        ev.stopPropagation();
+        return false;
+      }
+
       // Shift+Enter / Ctrl+Enter: insert newline for multi-line input.
       // xterm.js sends plain \r for all Enter variants, so Claude Code (Ink) can't
-      // distinguish them. We use tmux send-keys -H to send a line feed byte (0x0a)
-      // which the inner application recognizes as "insert newline" vs carriage return.
+      // distinguish them. The backend send-key route emits the CSI-u sequence
+      // (ESC [13;2u for Shift+Enter, ESC [13;5u for Ctrl+Enter) which current
+      // Claude Code recognizes as "insert newline" vs carriage return = submit.
       if (ev.key === 'Enter' && (ev.shiftKey || ev.ctrlKey) && ev.type === 'keydown') {
         if (this.activeSessionId) {
           if (this._localEchoEnabled) {
@@ -236,14 +251,10 @@ Object.assign(CodemanApp.prototype, {
     }
 
     // WebGL renderer for GPU-accelerated terminal rendering.
-    // Previously caused "page unresponsive" crashes from synchronous GPU stalls,
-    // but the 48KB/frame flush cap in flushPendingWrites() now prevents
-    // oversized terminal.write() calls that triggered the stalls.
-    // Disable with ?nowebgl URL param if GPU issues return.
-    // Auto-fallback: _initWebGL installs a long-task watchdog that disables
-    // WebGL sticky in localStorage after repeated GPU stalls (see app.js).
-    // Force re-enable after sticky disable with ?webgl=force.
-    // Lazy-loaded: script downloaded only on desktop (saves 244KB on mobile).
+    // Keep it opt-in: several browser/GPU combinations render terminal glyphs
+    // with missing/corrupt characters under rapid TUI redraws. The default
+    // renderer is slower but stable for remote agent sessions.
+    // Force-enable for testing with ?webgl=force.
     this._webglAddon = null;
     const _params = new URLSearchParams(location.search);
     if (_params.get('webgl') === 'force') {
@@ -263,7 +274,9 @@ Object.assign(CodemanApp.prototype, {
         return true;
       } catch { return false; }
     })();
+    const forceWebGL = _params.get('webgl') === 'force';
     const skipWebGL =
+      !forceWebGL ||
       MobileDetection.getDeviceType() !== 'desktop' ||
       _params.has('nowebgl') ||
       _stickyDisabled;
@@ -317,17 +330,40 @@ Object.assign(CodemanApp.prototype, {
     // Register link provider for clickable file paths in Bash tool output
     this.registerFilePathLinkProvider();
 
-    // Always use mouse wheel for terminal scrollback, never forward to application.
-    // Prevents Claude's Ink UI (plan mode selector) from capturing scroll as option navigation.
+    const scrollTerminalViewport = (lines) => {
+      if (!this.terminal || !Number.isFinite(lines) || lines === 0) return;
+      this._noteTerminalUserScroll(lines);
+      this.terminal.scrollLines(lines);
+    };
+    this._scrollTerminalViewport = scrollTerminalViewport;
+
+    // Always use mouse wheel for terminal scrollback, never forward to the
+    // application. Capture-phase handling beats xterm's alternate-scroll logic,
+    // which otherwise turns wheel movement into arrow keys for Ink TUIs.
+    const wheelToLines = (ev) => {
+      if (ev.deltaY === 0) return 0;
+      if (ev.deltaMode === 1) {
+        return ev.deltaY;
+      }
+      if (ev.deltaMode === 2) {
+        return ev.deltaY * Math.max(1, (this.terminal?.rows || 24) - 2);
+      }
+      const cellHeight = this.terminal?._core?._renderService?.dimensions?.css?.cell?.height || 16;
+      const rawLines = ev.deltaY / cellHeight;
+      return Math.sign(rawLines) * Math.max(1, Math.round(Math.abs(rawLines)));
+    };
+
     container.addEventListener(
       'wheel',
       (ev) => {
         ev.preventDefault();
-        const lines = Math.round(ev.deltaY / 25) || (ev.deltaY > 0 ? 1 : -1);
-        this._noteTerminalUserScroll(lines);
-        this.terminal.scrollLines(lines);
+        ev.stopPropagation();
+        if (typeof ev.stopImmediatePropagation === 'function') {
+          ev.stopImmediatePropagation();
+        }
+        scrollTerminalViewport(wheelToLines(ev));
       },
-      { passive: false }
+      { passive: false, capture: true }
     );
 
     // Touch scrolling — use terminal.scrollLines() for all devices.
