@@ -2227,7 +2227,12 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
   }
 
   getAttachArgs(muxName: string): string[] {
-    return ['-L', this.tmuxSocket, 'attach-session', '-t', muxName];
+    // `-d` detaches any other client already attached to this session, so a new
+    // webview/PTY attach can never coexist with a stale one. Without it, multiple
+    // clients on one session at different sizes make tmux pad the mismatched
+    // client with `.` dots (and at worst interleave redraws). One client per
+    // session ⇒ no dots.
+    return ['-L', this.tmuxSocket, 'attach-session', '-d', '-t', muxName];
   }
 
   setManualWindowSize(muxName: string): boolean {
