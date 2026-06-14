@@ -2261,10 +2261,21 @@ export class Session extends EventEmitter {
    * noteDesktopActivity). Without a desktop connected, small viewports
    * control the PTY size freely.
    *
+   * `options.sync` selects the synchronous tmux `resize-window` variant. Use it
+   * for the authoritative first resize of an attach handshake so the very first
+   * frame is rendered at the client's size and tmux never pads the viewport with
+   * `.`-dots while a fire-and-forget resize races first paint. The default
+   * (async) stays on the interactive resize hot path so a slow tmux can't stall
+   * the event loop on every browser resize.
+   *
    * @param cols - Number of columns (width in characters)
    * @param rows - Number of rows (height in lines)
    */
-  resize(cols: number, rows: number, options: { viewportType?: ResizeViewportType } = {}): void {
+  resize(
+    cols: number,
+    rows: number,
+    options: { viewportType?: ResizeViewportType; sync?: boolean } = {}
+  ): void {
     const isSmallViewport = options.viewportType === 'mobile' || options.viewportType === 'tablet';
     if (options.viewportType === 'desktop') {
       this._lastDesktopDims = { cols, rows };
@@ -2281,7 +2292,11 @@ export class Session extends EventEmitter {
       this._ptyCols = cols;
       this._ptyRows = rows;
       if (this._mux && this._muxSession) {
-        this._mux.resizeWindow?.(this._muxSession.muxName, cols, rows);
+        if (options.sync) {
+          this._mux.resizeWindowSync?.(this._muxSession.muxName, cols, rows);
+        } else {
+          this._mux.resizeWindow?.(this._muxSession.muxName, cols, rows);
+        }
       }
       this.ptyProcess.resize(cols, rows);
     }

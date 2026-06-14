@@ -179,11 +179,18 @@ export const RunPromptSchema = z.object({
 /**
  * Schema for POST /api/sessions/:id/resize
  * Resizes a session's terminal.
+ *
+ * `sync` opts into the synchronous tmux `resize-window` variant — used on the
+ * initial resize of an attach handshake so the first frame is rendered at the
+ * client's size (no `.`-dot padding from a stale manual window). Omit on the
+ * interactive resize hot path; the default async resize keeps the event loop
+ * responsive to other sessions.
  */
 export const ResizeSchema = z.object({
   cols: z.number().int().min(1).max(500),
   rows: z.number().int().min(1).max(200),
   viewportType: z.enum(['mobile', 'tablet', 'desktop']).optional(),
+  sync: z.boolean().optional(),
 });
 
 // ========== Case Routes ==========

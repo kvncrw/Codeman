@@ -1,5 +1,18 @@
 # aicodeman
 
+## Unreleased
+
+### Fixed
+
+- **Webview "dots gap" — single-client stale-window cause.** Codeman pins every tmux session to `window-size manual`, so when a webview client attaches at a size larger than the window's stale geometry (the 80×24 default, or a previous client's leftover size), tmux renders the smaller window and pads the rest of the client's viewport with `.`-dot cells. The `attach-session -d` fix already shipped in 0.9.14 only guarantees one client per session — it does nothing for the single-client stale-window case. This change makes the attach handshake authoritative on size:
+
+  - New `TmuxManager.resizeWindowSync()` (synchronous `execSync` variant of the existing fire-and-forget `resizeWindow`) is used for the once-per-attach authoritative resize so the tmux window is sized before first paint, not racing it. The async variant remains on the interactive resize hot path so a slow tmux can't stall the Fastify event loop on every browser resize.
+  - `createSession()` now uses `resizeWindowSync` for its initial 120×40 grow-out so a fresh session's window is deterministically sized before `setManualWindowSize` pins it and before the PTY attaches.
+  - `Session.resize()` accepts a new `options.sync` flag selecting the synchronous variant. The WebSocket terminal route (`{t:'z'}`) treats the first resize from each fresh connection as authoritative (per-connection flag) — reconnects and tab-switches re-arm it. The HTTP `/api/sessions/:id/resize` endpoint accepts `sync:true` in the body, and the frontend `sendResize()` sets it on the `forceHttp` (selectSession) path so the resize lands before the buffer is captured and shipped back.
+  - `getAttachArgs` test coverage was updated to assert the `-d` flag that shipped in 0.9.14; new tests cover `resizeWindowSync`, the `Session.resize` sync dispatch, and the WS per-connection first-resize-is-sync behavior.
+
+  The `fc` (`~/.local/bin/fc`) fix-codeman script remains useful as a safety net and is left unchanged. This change covers the single-client stale-window case (the remaining cause per the dots root-cause investigation); `fc` still earns its keep cleaning up the separate multi-client case when a codeman service restart leaves orphaned PTY clients that the `-d` attach flag didn't get a chance to detach (because no fresh attach was spawned for already-restored sessions). Running `fc` is harmless: it short-circuits with "all sessions already sized to their client" when there is nothing to fix.
+
 ## 0.9.14
 
 ### Patch Changes

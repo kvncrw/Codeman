@@ -2160,7 +2160,14 @@ Object.assign(CodemanApp.prototype, {
           : window.innerWidth < 768
             ? 'tablet'
             : 'desktop';
-    // Fast path: WebSocket resize
+    // `forceHttp` is the selectSession path: the authoritative first resize of
+    // a tab activation. Request the synchronous server-side resize-window so
+    // the tmux window is sized before the buffer is captured and shipped back —
+    // otherwise a stale manual window makes tmux pad the viewport with dots.
+    const sync = options.sync || options.forceHttp || false;
+    // Fast path: WebSocket resize. The server treats the FIRST {t:'z'} from
+    // each connection as authoritative regardless of the sync flag, so we
+    // don't need to track "first" client-side for the WS path.
     if (!options.forceHttp && this._wsReady && this._wsSessionId === sessionId) {
       try {
         this._ws.send(JSON.stringify({ t: 'z', c: dims.cols, r: dims.rows, v: viewportType }));
@@ -2172,7 +2179,7 @@ Object.assign(CodemanApp.prototype, {
     await fetch(`/api/sessions/${sessionId}/resize`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...dims, viewportType }),
+      body: JSON.stringify({ ...dims, viewportType, ...(sync ? { sync: true } : {}) }),
     });
     return changed;
   },

@@ -1051,7 +1051,7 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
         stdio: 'ignore',
         env: cleanEnv,
       });
-      this.resizeWindow(muxName, 120, 40);
+      this.resizeWindowSync(muxName, 120, 40);
 
       // Set remain-on-exit now that the server is running — must be before respawn-pane
       try {
@@ -2276,6 +2276,47 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
       }
     );
     return true;
+  }
+
+  /**
+   * Synchronous variant of {@link resizeWindow} for the authoritative first resize
+   * of an attach handshake (and for `createSession`, where the window must be at
+   * the right size before `setManualWindowSize` pins it and before the PTY client
+   * attaches).
+   *
+   * Why a separate sync path: codeman pins every session to `window-size manual`
+   * (see `setManualWindowSize`), so tmux will NOT grow the window to match a
+   * client on its own. If the window is left at the 80×24 default (or a previous
+   * client's stale size) when a larger webview client attaches, tmux renders the
+   * smaller window and pads the rest of the client's viewport with `.` dots — the
+   * exact "dots gap" bug. `attach-session -d` only guarantees one client per
+   * session; it does nothing for the single-client stale-window case. Awaiting
+   * the resize before first paint (instead of fire-and-forget) closes that race.
+   *
+   * Use the async {@link resizeWindow} on the interactive hot path; use this only
+   * for the once-per-attach authoritative sizing where a blocked event loop for
+   * up to {@link EXEC_TIMEOUT_MS} is acceptable (and rare).
+   */
+  resizeWindowSync(muxName: string, cols: number, rows: number): boolean {
+    if (!isValidMuxName(muxName)) {
+      console.error('[TmuxManager] Invalid session name in resizeWindowSync:', muxName);
+      return false;
+    }
+    if (!isValidTerminalDimension(cols) || !isValidTerminalDimension(rows)) {
+      console.error('[TmuxManager] Invalid resize dimensions (sync):', { cols, rows });
+      return false;
+    }
+
+    try {
+      execSync(`${this.tmux()} resize-window -t ${shellescape(muxName)} -x ${cols} -y ${rows}`, {
+        timeout: EXEC_TIMEOUT_MS,
+        stdio: 'ignore',
+      });
+      return true;
+    } catch (err) {
+      console.error('[TmuxManager] Failed to resize tmux window (sync):', err);
+      return false;
+    }
   }
 
   isAvailable(): boolean {

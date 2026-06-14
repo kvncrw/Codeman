@@ -201,6 +201,14 @@ export interface TerminalMultiplexer extends EventEmitter {
   /** Explicitly resize a mux window after Codeman accepts a terminal resize. */
   resizeWindow?(muxName: string, cols: number, rows: number): boolean;
 
+  /**
+   * Synchronous variant of {@link resizeWindow} for the authoritative first
+   * resize on attach / fresh session creation — awaits the tmux exec so the
+   * first frame the client sees is already at the right size (no `.`-dot padding).
+   * Use sparingly; the async variant remains the steady-state resize path.
+   */
+  resizeWindowSync?(muxName: string, cols: number, rows: number): boolean;
+
   // ========== Availability ==========
 
   /** Check if the multiplexer binary is available on the system */

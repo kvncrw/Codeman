@@ -23,7 +23,7 @@
  *     {"t":"r"}           — needs refresh (reload buffer)
  *   Client -> Server:
  *     {"t":"i","d":"..."} — input (keystroke or paste)
- *     {"t":"z","c":N,"r":N} — resize terminal
+ *     {"t":"z","c":N,"r":N} — resize terminal (first per connection is sync)
  */
 
 import { FastifyInstance } from 'fastify';
@@ -116,6 +116,15 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort, getHost
     const sizingToken = Symbol('ws-desktop-sizing');
     let holdsDesktopClaim = false;
 
+    // Per-connection "first resize" flag. The FIRST {t:'z'} from a fresh WS
+    // connection carries the new client's authoritative size, so it must use
+    // the synchronous tmux resize-window (see Session.resize options.sync).
+    // Without this, the codeman PTY (the tmux client) starts streaming frames
+    // before the window has been grown out of its stale manual size, and tmux
+    // pads the mismatched viewport with `.`-dot cells. Subsequent resizes on
+    // the same connection stay on the async hot path.
+    let hasAuthoritativeResized = false;
+
     // Attach message handler synchronously BEFORE any async work
     // (@fastify/websocket requirement to avoid dropped messages).
     socket.on('message', (raw) => {
@@ -146,10 +155,16 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort, getHost
             session.releaseDesktopSizing(sizingToken);
             holdsDesktopClaim = false;
           }
+          // First resize from this connection is authoritative: grow the tmux
+          // window synchronously so the first frame the client renders already
+          // matches (no dot-padding from a stale manual window). After the
+          // first, steady-state resizes stay non-blocking.
+          const sync = !hasAuthoritativeResized;
+          hasAuthoritativeResized = true;
           if (viewportType) {
-            session.resize(msg.c, msg.r, { viewportType });
+            session.resize(msg.c, msg.r, { viewportType, sync });
           } else {
-            session.resize(msg.c, msg.r);
+            session.resize(msg.c, msg.r, { sync });
           }
         }
       } catch {
