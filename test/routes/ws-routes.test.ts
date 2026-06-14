@@ -284,15 +284,17 @@ describe('ws-routes', () => {
 
         ws.send(JSON.stringify({ t: 'z', c: 120, r: 40 }));
 
+        // First resize on a connection is authoritative: server passes sync:true
+        // so the tmux window is sized before first paint (no dot-padding).
         await vi.waitFor(() => {
-          expect(session.resize).toHaveBeenCalledWith(120, 40);
+          expect(session.resize).toHaveBeenCalledWith(120, 40, { sync: true });
         });
       } finally {
         ws.close();
       }
     });
 
-    it('passes viewport type through for resize arbitration', async () => {
+    it('passes viewport type through for resize arbitration (first resize still sync)', async () => {
       const ws = await connectWs('/ws/sessions/ws-test-session/terminal');
       try {
         const session = ctx._session;
@@ -300,10 +302,57 @@ describe('ws-routes', () => {
         ws.send(JSON.stringify({ t: 'z', c: 48, r: 28, v: 'mobile' }));
 
         await vi.waitFor(() => {
-          expect(session.resize).toHaveBeenCalledWith(48, 28, { viewportType: 'mobile' });
+          expect(session.resize).toHaveBeenCalledWith(48, 28, { viewportType: 'mobile', sync: true });
         });
       } finally {
         ws.close();
+      }
+    });
+
+    it('drops the sync flag after the first resize so steady-state stays async', async () => {
+      const ws = await connectWs('/ws/sessions/ws-test-session/terminal');
+      try {
+        const session = ctx._session;
+
+        ws.send(JSON.stringify({ t: 'z', c: 120, r: 40 }));
+        await vi.waitFor(() => {
+          expect(session.resize).toHaveBeenCalledWith(120, 40, { sync: true });
+        });
+
+        // Second resize on the same connection: async hot path.
+        ws.send(JSON.stringify({ t: 'z', c: 200, r: 60 }));
+        await vi.waitFor(() => {
+          expect(session.resize).toHaveBeenCalledWith(200, 60, { sync: false });
+        });
+      } finally {
+        ws.close();
+      }
+    });
+
+    it('re-arms the sync flag for each fresh connection (reconnect re-sizes authoritatively)', async () => {
+      const first = await connectWs('/ws/sessions/ws-test-session/terminal');
+      try {
+        first.send(JSON.stringify({ t: 'z', c: 120, r: 40 }));
+        await vi.waitFor(() => {
+          expect(ctx._session.resize).toHaveBeenCalledWith(120, 40, { sync: true });
+        });
+      } finally {
+        first.close();
+      }
+
+      // Wait for the close handler to run.
+      await vi.waitFor(() => {
+        expect(ctx._session.listenerCount('terminal')).toBe(0);
+      });
+
+      const second = await connectWs('/ws/sessions/ws-test-session/terminal');
+      try {
+        second.send(JSON.stringify({ t: 'z', c: 180, r: 50 }));
+        await vi.waitFor(() => {
+          expect(ctx._session.resize).toHaveBeenCalledWith(180, 50, { sync: true });
+        });
+      } finally {
+        second.close();
       }
     });
 
@@ -319,10 +368,12 @@ describe('ws-routes', () => {
         const token = session.claimDesktopSizing.mock.calls[0][0];
 
         // A later small-viewport resize on the SAME connection drops the claim
-        // (window narrowed past the breakpoint).
+        // (window narrowed past the breakpoint). It's no longer the first
+        // resize, so sync is false.
         ws.send(JSON.stringify({ t: 'z', c: 48, r: 28, v: 'tablet' }));
         await vi.waitFor(() => {
           expect(session.releaseDesktopSizing).toHaveBeenCalledWith(token);
+          expect(session.resize).toHaveBeenCalledWith(48, 28, { viewportType: 'tablet', sync: false });
         });
       } finally {
         ws.close();
@@ -342,7 +393,7 @@ describe('ws-routes', () => {
         ws.send(JSON.stringify({ t: 'z', c: 1, r: 1 }));
 
         await vi.waitFor(() => {
-          expect(session.resize).toHaveBeenCalledWith(1, 1);
+          expect(session.resize).toHaveBeenCalledWith(1, 1, { sync: true });
         });
       } finally {
         ws.close();
@@ -357,7 +408,7 @@ describe('ws-routes', () => {
         ws.send(JSON.stringify({ t: 'z', c: 500, r: 200 }));
 
         await vi.waitFor(() => {
-          expect(session.resize).toHaveBeenCalledWith(500, 200);
+          expect(session.resize).toHaveBeenCalledWith(500, 200, { sync: true });
         });
       } finally {
         ws.close();

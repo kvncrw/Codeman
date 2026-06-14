@@ -98,9 +98,12 @@ describe('TmuxManager (unit)', () => {
   });
 
   describe('getAttachArgs', () => {
-    it('should attach every session through the dedicated Codeman socket', () => {
+    it('should attach every session through the dedicated Codeman socket with -d (one client per session)', () => {
       const args = manager.getAttachArgs('codeman-abc12345');
-      expect(args).toEqual(['-L', 'codeman', 'attach-session', '-t', 'codeman-abc12345']);
+      // `-d` detaches any other client already attached so a fresh webview PTY
+      // can never coexist with a stale one — multiple clients at mismatched
+      // sizes is one cause of the webview "dots" gap.
+      expect(args).toEqual(['-L', 'codeman', 'attach-session', '-d', '-t', 'codeman-abc12345']);
     });
 
     it('should attach registered sessions on the same dedicated socket (no per-session socket)', () => {
@@ -115,7 +118,7 @@ describe('TmuxManager (unit)', () => {
       });
 
       const args = manager.getAttachArgs('codeman-abc12345');
-      expect(args).toEqual(['-L', 'codeman', 'attach-session', '-t', 'codeman-abc12345']);
+      expect(args).toEqual(['-L', 'codeman', 'attach-session', '-d', '-t', 'codeman-abc12345']);
     });
   });
 
@@ -138,6 +141,42 @@ describe('TmuxManager (unit)', () => {
         expect.objectContaining({ timeout: expect.any(Number) }),
         expect.any(Function)
       );
+    });
+
+    it('synchronously resizes the tmux window for the authoritative attach-time resize', () => {
+      // resizeWindowSync is the once-per-attach variant that awaits tmux so the
+      // first frame the client sees is already at its size (no dot-padding from
+      // a stale manual window). It MUST use execSync, not the fire-and-forget
+      // exec, otherwise the first paint races the resize.
+      expect(manager.resizeWindowSync('codeman-abc12345', 180, 50)).toBe(true);
+
+      expect(mockedExecSync).toHaveBeenCalledWith(
+        "tmux -L 'codeman' resize-window -t 'codeman-abc12345' -x 180 -y 50",
+        expect.objectContaining({ timeout: expect.any(Number), stdio: 'ignore' })
+      );
+      // The async path must NOT have fired — we don't double-resize.
+      expect(mockedExec).not.toHaveBeenCalled();
+    });
+
+    it('rejects an invalid mux name for resizeWindowSync without spawning tmux', () => {
+      expect(manager.resizeWindowSync('bogus name; rm -rf /', 100, 30)).toBe(false);
+      expect(mockedExecSync).not.toHaveBeenCalled();
+    });
+
+    it('rejects out-of-range dimensions for resizeWindowSync without spawning tmux', () => {
+      expect(manager.resizeWindowSync('codeman-abc12345', 0, 30)).toBe(false);
+      expect(manager.resizeWindowSync('codeman-abc12345', 100, 0)).toBe(false);
+      expect(mockedExecSync).not.toHaveBeenCalled();
+    });
+
+    it('returns false (and logs) when tmux resize-window fails synchronously', () => {
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      mockedExecSync.mockImplementationOnce(() => {
+        throw new Error('tmux: server not running');
+      });
+      expect(manager.resizeWindowSync('codeman-abc12345', 100, 30)).toBe(false);
+      expect(errSpy).toHaveBeenCalled();
+      errSpy.mockRestore();
     });
   });
 

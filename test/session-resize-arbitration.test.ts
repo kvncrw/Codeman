@@ -172,4 +172,76 @@ describe('Session resize arbitration', () => {
       expect(resize).not.toHaveBeenCalled();
     });
   });
+
+  describe('sync option (authoritative attach-time resize)', () => {
+    type SessionWithMux = ResizeableSessionInternals & {
+      _mux: {
+        resizeWindow: ReturnType<typeof vi.fn>;
+        resizeWindowSync: ReturnType<typeof vi.fn>;
+      };
+      _muxSession: { muxName: string };
+    };
+
+    /** Wire a fake mux + session record into a Session so resize() can dispatch
+     *  to the sync/async tmux helpers. Returns the two vi.fn mocks. */
+    function attachFakeMux(session: Session) {
+      const internals = session as unknown as SessionWithMux;
+      internals._mux = {
+        resizeWindow: vi.fn(() => true),
+        resizeWindowSync: vi.fn(() => true),
+      };
+      internals._muxSession = { muxName: 'codeman-test' };
+      return { resizeWindow: internals._mux.resizeWindow, resizeWindowSync: internals._mux.resizeWindowSync };
+    }
+
+    it('routes to resizeWindowSync when options.sync is true', () => {
+      // The first resize of an attach handshake passes sync:true so the tmux
+      // window is grown synchronously before first paint — otherwise a stale
+      // manual window pads the viewport with '.' dots while an async resize
+      // races first paint.
+      const session = new Session({ workingDir: '/tmp', mode: 'shell' });
+      attachFakePty(session, 80, 24);
+      const { resizeWindow, resizeWindowSync } = attachFakeMux(session);
+
+      session.resize(180, 50, { sync: true });
+
+      expect(resizeWindowSync).toHaveBeenCalledWith('codeman-test', 180, 50);
+      expect(resizeWindow).not.toHaveBeenCalled();
+    });
+
+    it('routes to the async resizeWindow on the steady-state hot path', () => {
+      const session = new Session({ workingDir: '/tmp', mode: 'shell' });
+      attachFakePty(session, 80, 24);
+      const { resizeWindow, resizeWindowSync } = attachFakeMux(session);
+
+      session.resize(180, 50); // no options.sync
+
+      expect(resizeWindow).toHaveBeenCalledWith('codeman-test', 180, 50);
+      expect(resizeWindowSync).not.toHaveBeenCalled();
+    });
+
+    it('combines sync with viewportType arbitration', () => {
+      const session = new Session({ workingDir: '/tmp', mode: 'shell' });
+      attachFakePty(session, 80, 24);
+      const { resizeWindowSync } = attachFakeMux(session);
+
+      // Desktop first resize: sync AND viewportType both honored.
+      session.resize(200, 60, { viewportType: 'desktop', sync: true });
+
+      expect(resizeWindowSync).toHaveBeenCalledWith('codeman-test', 200, 60);
+    });
+
+    it('skips the mux resize entirely when the new dimensions match the cached ones', () => {
+      // Avoids redundant SIGWINCH / Ink full-screen redraws on tab switches at
+      // the same browser size — same short-circuit as the async path.
+      const session = new Session({ workingDir: '/tmp', mode: 'shell' });
+      attachFakePty(session, 180, 50);
+      const { resizeWindow, resizeWindowSync } = attachFakeMux(session);
+
+      session.resize(180, 50, { sync: true });
+
+      expect(resizeWindow).not.toHaveBeenCalled();
+      expect(resizeWindowSync).not.toHaveBeenCalled();
+    });
+  });
 });

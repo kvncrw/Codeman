@@ -369,7 +369,10 @@ describe('session-routes', () => {
       expect(res.statusCode).toBe(200);
       const body = JSON.parse(res.body);
       expect(body.success).toBe(true);
-      expect(harness.ctx._session.resize).toHaveBeenCalledWith(120, 40);
+      // No viewportType, no sync requested → undefined for both. The route
+      // still passes the options object so Session.resize sees a consistent
+      // third arg (it defaults to {} when omitted at the type level).
+      expect(harness.ctx._session.resize).toHaveBeenCalledWith(120, 40, { sync: undefined });
     });
 
     it('passes viewport type through for resize arbitration', async () => {
@@ -381,7 +384,39 @@ describe('session-routes', () => {
       expect(res.statusCode).toBe(200);
       const body = JSON.parse(res.body);
       expect(body.success).toBe(true);
-      expect(harness.ctx._session.resize).toHaveBeenCalledWith(48, 28, { viewportType: 'mobile' });
+      expect(harness.ctx._session.resize).toHaveBeenCalledWith(48, 28, {
+        viewportType: 'mobile',
+        sync: undefined,
+      });
+    });
+
+    it('passes sync:true through so Session.resize uses the synchronous tmux resize-window', async () => {
+      // selectSession / fresh-attach handshake sets sync:true so the tmux
+      // window is sized before the buffer is captured and shipped to the
+      // webview — otherwise a stale manual window pads the viewport with
+      // '.' dots while an async resize races first paint.
+      const res = await harness.app.inject({
+        method: 'POST',
+        url: `/api/sessions/${harness.ctx._sessionId}/resize`,
+        payload: { cols: 180, rows: 50, sync: true },
+      });
+      expect(res.statusCode).toBe(200);
+      const body = JSON.parse(res.body);
+      expect(body.success).toBe(true);
+      expect(harness.ctx._session.resize).toHaveBeenCalledWith(180, 50, { sync: true });
+    });
+
+    it('combines sync and viewportType when both are sent', async () => {
+      const res = await harness.app.inject({
+        method: 'POST',
+        url: `/api/sessions/${harness.ctx._sessionId}/resize`,
+        payload: { cols: 200, rows: 60, viewportType: 'desktop', sync: true },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(harness.ctx._session.resize).toHaveBeenCalledWith(200, 60, {
+        viewportType: 'desktop',
+        sync: true,
+      });
     });
 
     it('rejects cols exceeding max (500)', async () => {
