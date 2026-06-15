@@ -268,11 +268,20 @@ const VoiceInput = {
   _analyserSource: null, // MediaStreamSource for level meter
   _audioContext: null, // AudioContext for level meter
   _levelAnimFrame: null, // rAF handle for level meter
+  _chirpAudioCtx: null, // Dedicated AudioContext for the signaling chirp (separate from level meter ctx so chirps can fire when not recording)
+  _toggleKeyHandler: null, // stored ref so init() is idempotent across SSE reconnects
+
+  // Key codes that toggle voice listening from anywhere (terminal view, not
+  // text inputs). CapsLock is the primary (StarCraft-style push placement),
+  // Insert is a clean alternative that does NOT flip the OS caps-lock state.
+  // Easy to change — just edit this array.
+  TOGGLE_KEYS: ['CapsLock', 'Insert'],
 
   init() {
     this._initRecognition();
     // Always show buttons — if unsupported, toggle() shows a toast
     this._showButtons();
+    this._installToggleKeyHandler();
   },
 
   // --- Deepgram config (localStorage only, never sent to server) ---
@@ -319,10 +328,142 @@ const VoiceInput = {
   },
 
   toggle() {
+    const turningOn = !this.isRecording;
     if (this.isRecording) {
       this.stop();
     } else {
       this.start();
+    }
+    // Play the signaling chirp AFTER initiating the state change so the
+    // sound matches the result (ascending if we started, descending if we
+    // stopped). If start() bails early (no active session / unsupported),
+    // isRecording is still false and we play the OFF chirp to signal "nope".
+    const nowOn = this.isRecording;
+    if (nowOn !== turningOn) {
+      // start() or stop() didn't actually flip the state — play the chirp
+      // that matches the resulting state so the audio cue is honest.
+      this._playSignalChirp(nowOn);
+    } else {
+      this._playSignalChirp(turningOn);
+    }
+  },
+
+  /**
+   * Install a global keydown listener that toggles voice listening when
+   * CapsLock or Insert is pressed. Idempotent: safe to call multiple times
+   * across SSE reconnects (stores the handler ref and removes the previous
+   * listener before adding a new one).
+   *
+   * Guards:
+   *   - Ignored while focus is in a text input/textarea/contenteditable so
+   *     typing into the settings panel or modal fields doesn't fire it. The
+   *     terminal view (xterm.js) uses a hidden <textarea> helper for input
+   *     capture — that's deliberately excluded from the typing-target guard
+   *     so the shortcut works from the terminal.
+   *   - Ignored during CJK IME composition.
+   *   - ignored when Ctrl/Meta/Alt are held (don't collide with Ctrl+Shift+V
+   *     or other modified shortcuts).
+   */
+  _installToggleKeyHandler() {
+    if (this._toggleKeyHandler) {
+      document.removeEventListener('keydown', this._toggleKeyHandler, true);
+    }
+    const handler = (ev) => {
+      if (this.TOGGLE_KEYS.indexOf(ev.code) === -1) return;
+      if (ev.isComposing || ev.keyCode === 229) return;
+      // Don't fire when the user is actively typing in a real text field.
+      // xterm.js uses a hidden .xterm-helper-textarea for input routing —
+      // skip the guard for that so the shortcut works from the terminal.
+      if (this._isTypingTarget(ev.target)) return;
+      // Don't collide with Ctrl/Cmd/Alt combos (Ctrl+Shift+V voice shortcut
+      // stays separate; a modified CapsLock/Insert is almost certainly an
+      // editor or OS shortcut the user wanted).
+      if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      ev.preventDefault();
+      this.toggle();
+    };
+    this._toggleKeyHandler = handler;
+    // Capture phase so we beat xterm's keydown → onData path. preventDefault
+    // stops the OS from flipping the CapsLock LED state on browsers that
+    // respect it (Chromium on Linux does NOT suppress the LED flip even with
+    // preventDefault — see the notes in CHANGELOG / report).
+    document.addEventListener('keydown', handler, true);
+  },
+
+  /**
+   * Returns true if the event target is a real text-editing surface where
+   * CapsLock/Insert should fall through (settings inputs, modals, regular
+   * page textareas). The xterm.js hidden helper textarea is excluded so the
+   * shortcut works while focus is on the terminal.
+   */
+  _isTypingTarget(target) {
+    if (!target) return false;
+    const tag = target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') {
+      // xterm.js routes keydown through a hidden <textarea class="xterm-helper-textarea">.
+      // Treat it as the terminal, not a text input.
+      if (typeof target.className === 'string' && target.className.indexOf('xterm-helper-textarea') !== -1) {
+        return false;
+      }
+      return true;
+    }
+    if (target.isContentEditable) return true;
+    return false;
+  },
+
+  /**
+   * Play a short synthesized "signaling chirp" via the Web Audio API.
+   * StarCraft radar/comms-ping style: bright, quick, two-tone.
+   *   LISTEN-ON  = ascending pair  (~1046Hz → 1568Hz, ~70ms each)
+   *   LISTEN-OFF = descending pair (1568Hz → 1046Hz, ~70ms each)
+   * Square-ish wave (triangle for a cleaner edge than sine but less harsh
+   * than square), gain ~0.08, tiny attack/decay envelope to avoid clicks.
+   *
+   * Defaults ON. Respects the existing audioAlerts preference
+   * (notification-manager.js) if the user has muted audio alerts —
+   * the chirp is muted alongside other UI sounds. We read the preference
+   * fresh on each call so a mid-session toggle of the mute setting takes
+   * effect immediately without re-init.
+   */
+  _playSignalChirp(on) {
+    try {
+      // Honor the global audio-alert mute (notification-manager preferences).
+      // Default to playing if the preference object isn't available yet.
+      if (window.app?.notificationManager?.preferences) {
+        if (!window.app.notificationManager.preferences.audioAlerts) return;
+      }
+      if (!this._chirpAudioCtx) {
+        const Ctor = window.AudioContext || window.webkitAudioContext;
+        if (!Ctor) return;
+        this._chirpAudioCtx = new Ctor();
+      }
+      const ctx = this._chirpAudioCtx;
+      if (ctx.state === 'suspended') ctx.resume();
+      const now = ctx.currentTime;
+      // C6 = 1046.502, G6 = 1567.982. Ascending for ON, descending for OFF.
+      const f1 = on ? 1046.502 : 1567.982;
+      const f2 = on ? 1567.982 : 1046.502;
+      const dur = 0.07; // per tone
+      const gainPeak = 0.08;
+
+      const scheduleTone = (startAt, freq) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, startAt);
+        // Tiny attack (2ms) + decay to silence by end of tone to avoid clicks.
+        gain.gain.setValueAtTime(0.0001, startAt);
+        gain.gain.exponentialRampToValueAtTime(gainPeak, startAt + 0.002);
+        gain.gain.exponentialRampToValueAtTime(0.0001, startAt + dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(startAt);
+        osc.stop(startAt + dur + 0.005);
+      };
+      scheduleTone(now, f1);
+      scheduleTone(now + dur, f2);
+    } catch (_e) {
+      // Audio not available — silently skip. The toggle still works.
     }
   },
 
@@ -862,6 +1003,11 @@ const VoiceInput = {
     this._activeProvider = null;
     this._stopDurationTimer();
     this._stopLevelMeter();
+    // Close the chirp AudioContext so SSE reconnect doesn't leak one per cycle.
+    if (this._chirpAudioCtx) {
+      try { this._chirpAudioCtx.close(); } catch (_e) { /* */ }
+      this._chirpAudioCtx = null;
+    }
     if (this._webSpeechStream) {
       this._webSpeechStream.getTracks().forEach(t => t.stop());
       this._webSpeechStream = null;
