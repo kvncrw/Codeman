@@ -668,8 +668,22 @@ export function registerSessionRoutes(
 
   // ========== Send Named Key (tmux send-keys -H) ==========
   // Sends raw hex bytes to tmux pane for keys like Shift+Enter / Ctrl+Enter.
-  // Uses send-keys -H (hex) to inject 0x0a (line feed) which Claude Code's
-  // Ink input recognizes as "insert newline" vs 0x0d (carriage return = submit).
+  //
+  // xterm.js sends plain \r (0x0d = carriage return) for ALL Enter variants,
+  // so the inner TUI (Claude Code / Ink) cannot tell Shift+Enter from plain
+  // Enter. The custom keydown handler in terminal-ui.js intercepts
+  // Shift+Enter / Ctrl+Enter, returns false (preventing the \r from reaching
+  // xterm's onData → PTY), and POSTs {key:'S-Enter'} here instead. This route
+  // injects a line feed byte (0x0a) via `tmux send-keys -H` which Ink
+  // interprets as "insert newline" (vs 0x0d which submits).
+  //
+  // IMPORTANT: do NOT switch this to the Kitty/fixterms CSI-u encoding
+  // (ESC [13;2u for Shift+Enter). A prior attempt did exactly that (see git
+  // history for branch fix/webview-shift-enter-and-rocket-scroll commit
+  // 8457e8c) but Claude Code 2.1.x IGNORES CSI-u — the sequence was verified
+  // live (tmux send-keys -H ... 1b 5b 31 33 3b 32 75 reached the pane intact
+  // via od, but Claude's input box did not grow). The bare 0x0a line feed
+  // DOES work — verified live in the same session. Stick with 0x0a.
 
   app.post('/api/sessions/:id/send-key', async (req) => {
     const { id } = req.params as { id: string };

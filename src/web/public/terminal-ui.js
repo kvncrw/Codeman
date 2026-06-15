@@ -132,10 +132,31 @@ Object.assign(CodemanApp.prototype, {
         return false;
       }
 
+      // PageUp/PageDown should scroll the browser-side terminal history. If
+      // passed through to tmux, TUIs either ignore them or interpret them as
+      // navigation keys (Ink plan-mode selector, pager scroll, etc.), leaving
+      // the xterm scrollback stuck at the bottom.
+      if ((ev.key === 'PageUp' || ev.key === 'PageDown') && ev.type === 'keydown') {
+        if (this.terminal) {
+          const amount = Math.max(1, (this.terminal.rows || 24) - 2);
+          const lines = ev.key === 'PageUp' ? -amount : amount;
+          this._scrollTerminalViewport?.(lines);
+        }
+        ev.preventDefault();
+        ev.stopPropagation();
+        return false;
+      }
+
       // Shift+Enter / Ctrl+Enter: insert newline for multi-line input.
-      // xterm.js sends plain \r for all Enter variants, so Claude Code (Ink) can't
-      // distinguish them. We use tmux send-keys -H to send a line feed byte (0x0a)
-      // which the inner application recognizes as "insert newline" vs carriage return.
+      // xterm.js sends plain \r (0x0d) for all Enter variants, which the inner
+      // TUI (Claude Code / Ink) interprets as submit. Returning false here
+      // prevents that \r from reaching onData → PTY. Instead we POST to
+      // /send-key which injects 0x0a (line feed) via tmux send-keys -H; Ink
+      // treats \n as "insert newline" without submitting.
+      //
+      // Do NOT switch the backend to CSI-u (ESC[13;2u): Claude Code 2.1.x
+      // ignores it — verified live (see session-routes.ts comment). Stick with
+      // the bare 0x0a that Ink actually parses.
       if (ev.key === 'Enter' && (ev.shiftKey || ev.ctrlKey) && ev.type === 'keydown') {
         if (this.activeSessionId) {
           if (this._localEchoEnabled) {
@@ -317,17 +338,83 @@ Object.assign(CodemanApp.prototype, {
     // Register link provider for clickable file paths in Bash tool output
     this.registerFilePathLinkProvider();
 
-    // Always use mouse wheel for terminal scrollback, never forward to application.
-    // Prevents Claude's Ink UI (plan mode selector) from capturing scroll as option navigation.
+    // Terminal viewport scroll helper — used by wheel, touch, and PageUp/Down.
+    // Centralised so every scroll source updates _noteTerminalUserScroll for
+    // sticky-scroll arbitration (see flushPendingWrites).
+    const scrollTerminalViewport = (lines) => {
+      if (!this.terminal || !Number.isFinite(lines) || lines === 0) return;
+      this._noteTerminalUserScroll(lines);
+      this.terminal.scrollLines(lines);
+    };
+    this._scrollTerminalViewport = scrollTerminalViewport;
+
+    // Mouse wheel for terminal scrollback — never forward to the application.
+    //
+    // Root cause of intermittent "rocket scroll" jank: the old handler divided
+    // deltaY by a fixed 25 with no regard for WheelEvent.deltaMode, so:
+    //   - deltaMode 0 (pixel mode, used by trackpads + Chrome on Linux):
+    //     a two-finger trackpad swipe reports deltaY=300..800 per frame →
+    //     12..32 lines/frame → 720..1920 lines/sec (rocket scroll). Momentum
+    //     scrolling continues this for seconds after the fingers lift.
+    //   - deltaMode 1 (line mode, used by Firefox): deltaY is ALREADY lines,
+    //     but dividing by 25 turns a 3-line notch into 0 lines (dead zone).
+    //   - deltaMode 2 (page mode): deltaY is pages, dividing by 25 → 0.
+    // The fallback `|| (ev.deltaY > 0 ? 1 : -1)` also fired on every sub-pixel
+    // trackpad jitter, producing 1-line jumps on otherwise still fingers.
+    //
+    // Fix: normalise every deltaMode to LINES using the actual rendered cell
+    // height, cap the per-frame line count so a trackpad momentum burst can't
+    // rocket past the viewport, and accumulate sub-line pixel fractions for
+    // smooth slow scrolling. Capture-phase + stopImmediatePropagation prevents
+    // xterm's internal alternate-scroll handler from ALSO turning the wheel
+    // into arrow-key input (which makes Ink TUIs like the plan-mode selector
+    // capture scroll as option navigation).
+    const wheelToLines = (ev) => {
+      if (ev.deltaY === 0) return 0;
+      if (ev.deltaMode === 1) {
+        // Line mode (Firefox / some mice): deltaY is already whole lines.
+        return ev.deltaY;
+      }
+      if (ev.deltaMode === 2) {
+        // Page mode: deltaY is pages — convert to ~viewport height.
+        return ev.deltaY * Math.max(1, (this.terminal?.rows || 24) - 2);
+      }
+      // Pixel mode (deltaMode 0): trackpads, Chrome, most modern mice.
+      // Divide by actual cell height for accurate line conversion.
+      const cellHeight = this.terminal?._core?._renderService?.dimensions?.css?.cell?.height || 16;
+      const rawLines = ev.deltaY / cellHeight;
+      return Math.sign(rawLines) * Math.max(1, Math.round(Math.abs(rawLines)));
+    };
+
+    // Per-frame line cap — prevents rocket scroll from trackpad momentum.
+    // A viewport is typically 24..50 rows; 6 rows/frame (≈360 rows/sec at 60fps)
+    // is fast but controlled. Without this a trackpad burst scrolls hundreds
+    // of rows per frame, making scrollback impossible to navigate.
+    const MAX_WHEEL_LINES_PER_FRAME = 6;
+    let wheelSubLineAccum = 0; // accumulate sub-line pixel fractions for smoothness
+
     container.addEventListener(
       'wheel',
       (ev) => {
         ev.preventDefault();
-        const lines = Math.round(ev.deltaY / 25) || (ev.deltaY > 0 ? 1 : -1);
-        this._noteTerminalUserScroll(lines);
-        this.terminal.scrollLines(lines);
+        ev.stopPropagation();
+        if (typeof ev.stopImmediatePropagation === 'function') {
+          ev.stopImmediatePropagation();
+        }
+        let lines = wheelToLines(ev);
+        if (lines === 0) return;
+        // Accumulate fractional lines from pixel-mode scroll for smoothness
+        // (a slow trackpad swipe may move <1 cell per frame).
+        wheelSubLineAccum += lines;
+        const wholeLines = Math.trunc(wheelSubLineAccum);
+        if (wholeLines === 0) return;
+        wheelSubLineAccum -= wholeLines;
+        // Cap to prevent rocket scroll — the viewport cannot usefully absorb
+        // more than a few rows per frame without the user losing their place.
+        const capped = Math.sign(wholeLines) * Math.min(Math.abs(wholeLines), MAX_WHEEL_LINES_PER_FRAME);
+        scrollTerminalViewport(capped);
       },
-      { passive: false }
+      { passive: false, capture: true }
     );
 
     // Touch scrolling — use terminal.scrollLines() for all devices.
@@ -348,9 +435,14 @@ Object.assign(CodemanApp.prototype, {
         lastTime = timestamp;
 
         if (!isTouching && Math.abs(velocity) > 0.3) {
-          // Momentum phase — convert pixel velocity to lines
+          // Momentum phase — convert pixel velocity to lines, with the same
+          // per-frame cap as the wheel handler to prevent rocket scroll on
+          // fast swipes with high residual velocity.
           const lines = Math.round(velocity / cellHeight());
-          if (lines !== 0) this.terminal.scrollLines(lines);
+          if (lines !== 0) {
+            const capped = Math.sign(lines) * Math.min(Math.abs(lines), MAX_WHEEL_LINES_PER_FRAME);
+            scrollTerminalViewport(capped);
+          }
           velocity *= 0.92;
           scrollFrame = requestAnimationFrame(scrollLoop);
         } else if (!isTouching) {
@@ -395,12 +487,12 @@ Object.assign(CodemanApp.prototype, {
             pixelAccum += delta;
             velocity = delta * 1.2;
             touchLastY = touchY;
-            // Convert accumulated pixels to whole lines
+            // Convert accumulated pixels to whole lines, capped per-frame
             const ch = cellHeight();
             const lines = Math.trunc(pixelAccum / ch);
             if (lines !== 0) {
-              this._noteTerminalUserScroll(lines);
-              this.terminal.scrollLines(lines);
+              const capped = Math.sign(lines) * Math.min(Math.abs(lines), MAX_WHEEL_LINES_PER_FRAME);
+              scrollTerminalViewport(capped);
               pixelAccum -= lines * ch;
             }
           }

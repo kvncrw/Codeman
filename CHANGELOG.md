@@ -1,5 +1,13 @@
 # aicodeman
 
+## Unreleased
+
+### Fixed
+
+- **Webview Shift+Enter / Ctrl+Enter now inserts a newline instead of being silently ignored.** A prior fix attempt (branch `fix/webview-shift-enter-and-rocket-scroll`, commit `8457e8c`) replaced the bare `0x0a` line feed in the `/api/sessions/:id/send-key` route with the Kitty/fixterms CSI-u encoding (`ESC[13;2u` for Shift+Enter). Verified live against Claude Code 2.1.177: **Claude Code ignores CSI-u entirely** — the bytes reach the pane intact (confirmed via `od`), but the TUI's Ink input parser does not grow to a second line. The bare `0x0a` line feed DOES work — same session, same test, newline inserted immediately. This change keeps the `0x0a` encoding that was already on master (never shipped CSI-u), and adds regression-guard tests + comments at both the route and the frontend handler so the CSI-u dead-end is not re-attempted. The xterm.js `attachCustomKeyEventHandler` correctly returns `false` for Shift+Enter to suppress the plain `\r` — no change needed there; the root cause was purely the byte sequence, not the event handler.
+
+- **Terminal wheel scroll no longer "rocket scrolls" on trackpads.** The old wheel handler divided `deltaY` by a fixed 25 with no regard for `WheelEvent.deltaMode`, so a two-finger trackpad swipe (pixel mode, `deltaY`=300..800/frame) produced 12..32 lines per frame = 720..1920 lines/sec — the viewport rocketed past the content the user was trying to read. The fix normalises every `deltaMode` (0=pixel, 1=line, 2=page) to lines using the actual rendered cell height, caps the per-frame line count at 6 (controlled fast scroll, no rocket), and accumulates sub-line pixel fractions for smooth slow scrolling. The handler now uses capture-phase + `stopImmediatePropagation` so xterm's internal alternate-scroll handler cannot ALSO turn the wheel into arrow-key input (which made Ink TUIs like the plan-mode selector capture scroll as option navigation). The same cap is applied to touch momentum scrolling. `PageUp`/`PageDown` now scroll the xterm viewport directly instead of being forwarded to the TUI.
+
 ## 0.9.14
 
 ### Patch Changes

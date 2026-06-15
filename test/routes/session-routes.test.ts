@@ -110,6 +110,50 @@ describe('session-routes', () => {
       expect(argv).toContain('-H');
     });
 
+    it('sends bare 0x0a (line feed) for Shift+Enter — NOT CSI-u', async () => {
+      // Claude Code 2.1.x ignores the Kitty/fixterms CSI-u encoding
+      // (ESC[13;2u). The bare 0x0a line feed is what Ink actually parses as
+      // "insert newline" without submitting. Guard against a regression that
+      // re-introduces CSI-u (which was tried and reverted — see the route
+      // comment and git history for 8457e8c).
+      execFile.mockReset();
+      execFile.mockImplementation((_bin: string, _argv: string[], _opts: unknown, cb: (e: Error | null) => void) =>
+        cb(null)
+      );
+
+      await harness.app.inject({
+        method: 'POST',
+        url: '/api/sessions/test-session-1/send-key',
+        payload: { key: 'S-Enter' },
+      });
+
+      // argv = ['-L', 'codeman', 'send-keys', '-H', '-t', '<muxName>', ...hex]
+      // Extract hex bytes by filtering out the known tmux flags/options.
+      const argv = execFile.mock.calls[0][1] as string[];
+      const hexBytes = argv.filter((a) => /^[0-9a-f]{2}$/.test(a));
+      expect(hexBytes).toEqual(['0a']);
+      // Must NOT contain the CSI-u prefix ESC=1b or the 'u' terminator=75.
+      expect(hexBytes).not.toContain('1b');
+      expect(hexBytes).not.toContain('75');
+    });
+
+    it('sends bare 0x0a for Ctrl+Enter too (same Ink newline-insert path)', async () => {
+      execFile.mockReset();
+      execFile.mockImplementation((_bin: string, _argv: string[], _opts: unknown, cb: (e: Error | null) => void) =>
+        cb(null)
+      );
+
+      await harness.app.inject({
+        method: 'POST',
+        url: '/api/sessions/test-session-1/send-key',
+        payload: { key: 'C-Enter' },
+      });
+
+      const argv = execFile.mock.calls[0][1] as string[];
+      const hexBytes = argv.filter((a) => /^[0-9a-f]{2}$/.test(a));
+      expect(hexBytes).toEqual(['0a']);
+    });
+
     it('rejects keys outside the hex allowlist without invoking tmux', async () => {
       execFile.mockReset();
       const res = await harness.app.inject({
