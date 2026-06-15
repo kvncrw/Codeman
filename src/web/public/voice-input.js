@@ -270,12 +270,20 @@ const VoiceInput = {
   _levelAnimFrame: null, // rAF handle for level meter
   _chirpAudioCtx: null, // Dedicated AudioContext for the signaling chirp (separate from level meter ctx so chirps can fire when not recording)
   _toggleKeyHandler: null, // stored ref so init() is idempotent across SSE reconnects
+  _recBadgeEl: null, // fixed-position "● Listening…" badge (always-visible recording signal)
+  _recBadgeTimer: null, // rAF/interval updating the badge's elapsed-seconds counter
 
   // Key codes that toggle voice listening from anywhere (terminal view, not
-  // text inputs). CapsLock is the primary (StarCraft-style push placement),
-  // Insert is a clean alternative that does NOT flip the OS caps-lock state.
-  // Easy to change — just edit this array.
-  TOGGLE_KEYS: ['CapsLock', 'Insert'],
+  // text inputs).
+  //
+  // DO NOT add 'CapsLock' back to this list by default. On Kevin's Hyprland
+  // setup the compositor remaps CapsLock to the Compose key
+  // (`kb_options = compose:caps` in ~/.config/hypr/input.conf), so Chromium
+  // never receives a 'CapsLock' keydown — it arrives as a Compose sequence
+  // instead and the toggle silently does nothing. Insert is untouched by
+  // that remap and is the reliable primary on this machine. (If you want
+  // CapsLock back on a machine without compose:caps, append it here.)
+  TOGGLE_KEYS: ['Insert'],
 
   init() {
     this._initRecognition();
@@ -492,6 +500,7 @@ const VoiceInput = {
     this._recordingStartedAt = Date.now();
     this._updateButtons('recording');
     this._showPreview('Listening...', 'deepgram');
+    this._showRecBadge();
     this._startDurationTimer();
 
     const keyterms = (cfg.keyterms || 'refactor, endpoint, middleware, callback, async, regex, TypeScript, npm, API, deploy, config, linter, env, webhook, schema, CLI, JSON, CSS, DOM, SSE, backend, frontend, localhost, dependencies, repository, merge, rebase, diff, commit, com')
@@ -555,6 +564,7 @@ const VoiceInput = {
     this._recordingStartedAt = Date.now();
     this._updateButtons('recording');
     this._showPreview('Listening...');
+    this._showRecBadge();
     this._startDurationTimer();
     try {
       this.recognition.start();
@@ -592,6 +602,7 @@ const VoiceInput = {
     this._stopLevelMeter();
     this._updateButtons('idle');
     this._hidePreview();
+    this._hideRecBadge();
 
     if (this._activeProvider === 'deepgram') {
       DeepgramProvider.stop();
@@ -968,6 +979,71 @@ const VoiceInput = {
     }
   },
 
+  /**
+   * Show the prominent fixed-position "● Listening…" badge. This is the
+   * always-visible recording signal — the floating preview overlay can be
+   * missed (small, near cursor), but this badge sits at the top of the
+   * viewport with a pulsing red dot + elapsed timer so it's unmistakable.
+   * Shows for BOTH the keydown-toggle and the button-click paths (anything
+   * that flips isRecording → true via start()).
+   */
+  _showRecBadge() {
+    try {
+      if (!this._recBadgeEl) {
+        const badge = document.createElement('div');
+        badge.className = 'voice-rec-badge';
+        badge.setAttribute('role', 'status');
+        badge.setAttribute('aria-live', 'polite');
+        badge.innerHTML =
+          '<span class="voice-rec-badge-dot" aria-hidden="true"></span>' +
+          '<span class="voice-rec-badge-text">Listening</span>' +
+          '<span class="voice-rec-badge-time" aria-hidden="true">0:00</span>';
+        document.body.appendChild(badge);
+        this._recBadgeEl = badge;
+      }
+      // Force-add the visible class on a fresh frame so CSS animations
+      // re-trigger if the badge was reused across recordings.
+      this._recBadgeEl.classList.remove('visible');
+      void this._recBadgeEl.offsetWidth; // reflow to restart animation
+      this._recBadgeEl.classList.add('visible');
+      this._startBadgeTimer();
+    } catch (_e) {
+      // DOM not ready — badge is best-effort, recording still works.
+    }
+  },
+
+  _hideRecBadge() {
+    if (this._recBadgeEl) {
+      this._recBadgeEl.classList.remove('visible');
+    }
+    this._stopBadgeTimer();
+  },
+
+  _startBadgeTimer() {
+    this._stopBadgeTimer();
+    const startedAt = this._recordingStartedAt || Date.now();
+    const update = () => {
+      if (!this._recBadgeEl || !this.isRecording) {
+        this._stopBadgeTimer();
+        return;
+      }
+      const elapsed = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+      const m = Math.floor(elapsed / 60);
+      const s = elapsed % 60;
+      const timeEl = this._recBadgeEl.querySelector('.voice-rec-badge-time');
+      if (timeEl) timeEl.textContent = `${m}:${String(s).padStart(2, '0')}`;
+      this._recBadgeTimer = requestAnimationFrame(update);
+    };
+    this._recBadgeTimer = requestAnimationFrame(update);
+  },
+
+  _stopBadgeTimer() {
+    if (this._recBadgeTimer) {
+      cancelAnimationFrame(this._recBadgeTimer);
+      this._recBadgeTimer = null;
+    }
+  },
+
   _updateButtons(state) {
     const isRecording = state === 'recording';
     // Desktop button
@@ -1003,6 +1079,8 @@ const VoiceInput = {
     this._activeProvider = null;
     this._stopDurationTimer();
     this._stopLevelMeter();
+    this._hideRecBadge();
+    this._stopBadgeTimer();
     // Close the chirp AudioContext so SSE reconnect doesn't leak one per cycle.
     if (this._chirpAudioCtx) {
       try { this._chirpAudioCtx.close(); } catch (_e) { /* */ }
@@ -1015,6 +1093,11 @@ const VoiceInput = {
     if (this.previewEl) {
       this.previewEl.remove();
       this.previewEl = null;
+    }
+    // Remove the badge element itself so a reconnect starts clean.
+    if (this._recBadgeEl) {
+      try { this._recBadgeEl.remove(); } catch (_e) { /* */ }
+      this._recBadgeEl = null;
     }
     clearTimeout(this.silenceTimeout);
     clearTimeout(this._stabilityTimer);

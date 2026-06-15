@@ -1089,6 +1089,21 @@ html.mobile-init .file-browser-panel {
     padding: 6px 14px;
   }
 
+  /* Voice recording badge — center-top on mobile so it's visible even with
+     the header utility tray collapsed on narrow viewports. */
+  .voice-rec-badge {
+    top: calc(var(--safe-area-top, 0px) + 8px);
+    right: 50%;
+    transform: translateX(50%);
+    font-size: 0.85rem;
+    padding: 6px 12px 6px 10px;
+    gap: 6px;
+  }
+  .voice-rec-badge.visible {
+    /* preserve translateX(50%) centering across the in-animation */
+    animation: voice-rec-badge-in 0.18s ease-out;
+  }
+
   /* Add case button - compact (keeping for when shown via menu) */
   .btn-case-add {
     display: none !important;
