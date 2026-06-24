@@ -269,10 +269,18 @@ Object.assign(CodemanApp.prototype, {
         return true;
       } catch { return false; }
     })();
+    // DOM renderer is the DEFAULT. On some GPUs the xterm WebGL texture-atlas
+    // corrupts: specific glyphs render blank/tofu ("ghosted" characters) and
+    // selection re-renders as boxes. The longtask watchdog never catches it
+    // because atlas corruption doesn't stall the main thread. The DOM renderer
+    // is reliable across GPUs/displays. Opt back into GPU acceleration per-load
+    // with ?webgl=force (which also clears the sticky-disabled marker above).
+    const _webglForced = _params.get('webgl') === 'force';
     const skipWebGL =
       MobileDetection.getDeviceType() !== 'desktop' ||
       _params.has('nowebgl') ||
-      _stickyDisabled;
+      _stickyDisabled ||
+      !_webglForced;
     if (_stickyDisabled) {
       console.log('[CRASH-DIAG] WebGL sticky-disabled from prior stalls — DOM renderer in use. Re-enable: ?webgl=force');
     }
