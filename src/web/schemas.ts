@@ -411,6 +411,9 @@ export const SettingsUpdateSchema = z
     // toggle signals it out-of-band here rather than via showPlanUsageLimits.
     statusLineTelemetry: z.boolean().optional(),
     showRedrawButton: z.boolean().optional(),
+    // Terminal renderer — per-device display key (stripped from the server payload
+    // client-side like skin/localEcho); schema entry kept so a stray sync is tolerated.
+    webglRenderer: z.boolean().optional(),
     // Input
     gestureControlEnabled: z.boolean().optional(),
     // Claude CLI settings

@@ -715,6 +715,45 @@ class CodemanApp {
   }
 
   /**
+   * Live-apply the "WebGL Renderer (GPU)" app setting (per-device, default OFF
+   * → DOM renderer). Called from saveAppSettings so a toggle takes effect
+   * without a reload: enabling loads/activates the addon, disabling disposes
+   * it and repaints. URL overrides still win — ?nowebgl blocks activation here
+   * just like at terminal init. The sticky disable is cleared on enable (the
+   * user explicitly asked for WebGL, same intent as ?webgl=force).
+   */
+  applyWebGLRendererSetting(enabled) {
+    if (!this.terminal) return;
+    if (enabled) {
+      if (this._webglAddon) return;
+      const params = new URLSearchParams(location.search);
+      if (MobileDetection.getDeviceType() !== 'desktop' || params.has('nowebgl')) return;
+      try { localStorage.removeItem('codeman-webgl-disabled'); } catch {}
+      if (typeof WebglAddon !== 'undefined') {
+        this._initWebGL();
+      } else {
+        // Lazy-load path (mirrors terminal-ui init) — re-check the setting on
+        // load in case it was toggled back off while the script downloaded.
+        const wglScript = document.createElement('script');
+        wglScript.src = 'vendor/xterm-addon-webgl.min.js';
+        wglScript.onload = () => {
+          try {
+            if (this.loadAppSettingsFromStorage().webglRenderer === true) this._initWebGL();
+          } catch { /* settings unreadable — leave DOM renderer */ }
+        };
+        wglScript.onerror = () => console.warn('[CRASH-DIAG] Failed to load WebGL addon — using canvas renderer');
+        document.head.appendChild(wglScript);
+      }
+    } else if (this._webglAddon) {
+      this._disposeWebGLObserver();
+      try { this._webglAddon.dispose(); } catch { /* already disposed */ }
+      this._webglAddon = null;
+      this._scheduleTerminalRepaint();
+      console.log('[CRASH-DIAG] WebGL renderer disabled via app setting — DOM renderer in use');
+    }
+  }
+
+  /**
    * Watch for sustained main-thread stalls that indicate WebGL/GPU trouble.
    * After WEBGL_FALLBACK.LONGTASK_COUNT long tasks (>=LONGTASK_MS each) within
    * WINDOW_MS, dispose the WebGL addon and persist a sticky disable so

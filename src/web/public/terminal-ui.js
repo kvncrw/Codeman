@@ -241,14 +241,18 @@ Object.assign(CodemanApp.prototype, {
       }
     }
 
-    // WebGL renderer for GPU-accelerated terminal rendering.
-    // Previously caused "page unresponsive" crashes from synchronous GPU stalls,
-    // but the 48KB/frame flush cap in flushPendingWrites() now prevents
-    // oversized terminal.write() calls that triggered the stalls.
-    // Disable with ?nowebgl URL param if GPU issues return.
+    // WebGL renderer for GPU-accelerated terminal rendering — OPT-IN via the
+    // "WebGL Renderer (GPU)" app setting (default OFF → reliable DOM renderer).
+    // Some GPUs corrupt xterm's WebGL glyph atlas: specific glyphs render
+    // blank/tofu ("ghosted" characters) and selection re-renders as boxes. The
+    // long-task watchdog can't catch that (atlas corruption doesn't stall the
+    // main thread), so WebGL must not be a silent default.
+    // URL overrides: ?webgl=force enables for this load (and clears the sticky
+    // disable); ?nowebgl disables regardless of the setting.
     // Auto-fallback: _initWebGL installs a long-task watchdog that disables
     // WebGL sticky in localStorage after repeated GPU stalls (see app.js).
-    // Force re-enable after sticky disable with ?webgl=force.
+    // Live toggle: applyWebGLRendererSetting (app.js) activates/disposes the
+    // addon when the setting is saved — no reload needed.
     // Lazy-loaded: script downloaded only on desktop (saves 244KB on mobile).
     this._webglAddon = null;
     const _params = new URLSearchParams(location.search);
@@ -269,10 +273,17 @@ Object.assign(CodemanApp.prototype, {
         return true;
       } catch { return false; }
     })();
+    // Per-device app setting (displayKeys) — synchronous read from the local
+    // settings blob; absent key = OFF. loadAppSettingsFromStorage is the
+    // settings-ui.js mixin on this same CodemanApp instance.
+    const _webglSettingOn = (() => {
+      try { return this.loadAppSettingsFromStorage().webglRenderer === true; } catch { return false; }
+    })();
     const skipWebGL =
       MobileDetection.getDeviceType() !== 'desktop' ||
       _params.has('nowebgl') ||
-      _stickyDisabled;
+      _stickyDisabled ||
+      !(_params.get('webgl') === 'force' || _webglSettingOn);
     if (_stickyDisabled) {
       console.log('[CRASH-DIAG] WebGL sticky-disabled from prior stalls — DOM renderer in use. Re-enable: ?webgl=force');
     }
