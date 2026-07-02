@@ -20,7 +20,10 @@ import { getTaskQueue } from './task-queue.js';
 import { getRalphLoop } from './ralph-loop.js';
 import { getStore } from './state-store.js';
 import { getErrorMessage } from './types.js';
+import type { SessionMode } from './types.js';
 import { isSupportedAttachmentExtension } from './attachment-registry.js';
+import { isCodexAvailable } from './utils/codex-cli-resolver.js';
+import { isOpenCodeAvailable } from './utils/opencode-cli-resolver.js';
 
 const require = createRequire(import.meta.url);
 const pkg = require('../package.json') as { version: string };
@@ -28,6 +31,30 @@ const pkg = require('../package.json') as { version: string };
 const program = new Command();
 
 program.name('codeman').description('Claude Code session manager with autonomous Ralph Loop').version(pkg.version);
+
+const SESSION_MODES: readonly SessionMode[] = ['claude', 'codex', 'opencode', 'shell'];
+
+/**
+ * Validate a `--mode` value and confirm the chosen backend CLI is installed.
+ * Mirrors the availability gating the web session route applies. Exits the
+ * process with a clear message on an invalid mode or a missing backend CLI.
+ */
+function resolveSessionMode(raw: string | undefined): SessionMode {
+  const mode = (raw ?? 'claude') as SessionMode;
+  if (!SESSION_MODES.includes(mode)) {
+    console.error(chalk.red(`✗ Invalid --mode '${raw}'. Valid modes: ${SESSION_MODES.join(', ')}`));
+    process.exit(1);
+  }
+  if (mode === 'codex' && !isCodexAvailable()) {
+    console.error(chalk.red('✗ Codex CLI not found. Install with: npm install -g @openai/codex'));
+    process.exit(1);
+  }
+  if (mode === 'opencode' && !isOpenCodeAvailable()) {
+    console.error(chalk.red('✗ OpenCode CLI not found. Install with: curl -fsSL https://opencode.ai/install | bash'));
+    process.exit(1);
+  }
+  return mode;
+}
 
 function makeAttachmentMagicLink(filePath: string): string {
   return `codeman://attach?path=${encodeURIComponent(filePath)}`;
@@ -122,13 +149,16 @@ const sessionCmd = program.command('session').alias('s').description('Manage Cla
 
 sessionCmd
   .command('start')
-  .description('Start a new Claude session')
+  .description('Start a new session')
   .option('-d, --dir <path>', 'Working directory', process.cwd())
+  .option('-m, --mode <mode>', 'Agent backend: claude | codex | opencode | shell', 'claude')
   .action(async (options) => {
     try {
+      const mode = resolveSessionMode(options.mode);
       const manager = getSessionManager();
-      const session = await manager.createSession(options.dir);
+      const session = await manager.createSession(options.dir, mode);
       console.log(chalk.green(`✓ Session started: ${session.id}`));
+      console.log(`  Mode: ${mode}`);
       console.log(`  Working directory: ${session.workingDir}`);
       console.log(`  PID: ${session.pid}`);
     } catch (err) {
@@ -535,10 +565,12 @@ program
   .command('start')
   .description('Start a new session (shorthand)')
   .option('-d, --dir <path>', 'Working directory', process.cwd())
+  .option('-m, --mode <mode>', 'Agent backend: claude | codex | opencode | shell', 'claude')
   .action(async (options) => {
+    const mode = resolveSessionMode(options.mode);
     const manager = getSessionManager();
-    const session = await manager.createSession(options.dir);
-    console.log(chalk.green(`✓ Session started: ${session.id}`));
+    const session = await manager.createSession(options.dir, mode);
+    console.log(chalk.green(`✓ Session started: ${session.id} (${mode})`));
   });
 
 program

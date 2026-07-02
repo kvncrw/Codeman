@@ -26,6 +26,7 @@ import { EventEmitter } from 'node:events';
 import { Session } from './session.js';
 import { getStore } from './state-store.js';
 import { SessionState } from './types.js';
+import type { SessionMode } from './types.js';
 
 /**
  * Events emitted by SessionManager
@@ -94,7 +95,7 @@ export class SessionManager extends EventEmitter {
    * @returns The newly created session
    * @throws Error if max concurrent sessions limit reached
    */
-  async createSession(workingDir: string): Promise<Session> {
+  async createSession(workingDir: string, mode?: SessionMode): Promise<Session> {
     // Wait for any pending session creation to complete (mutex pattern)
     while (this._sessionCreationLock) {
       await this._sessionCreationLock;
@@ -116,7 +117,7 @@ export class SessionManager extends EventEmitter {
         throw new Error(`Maximum concurrent sessions (${config.maxConcurrentSessions}) reached`);
       }
 
-      const session = new Session({ workingDir });
+      const session = new Session(mode ? { workingDir, mode } : { workingDir });
 
       // Set up event forwarding with stored handlers for cleanup
       const handlers: SessionHandlers = {
